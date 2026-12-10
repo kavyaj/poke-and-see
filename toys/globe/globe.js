@@ -15,6 +15,7 @@ const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true 
 const DPR = Math.min(devicePixelRatio || 1, 2);
 renderer.setPixelRatio(DPR);
 const ANISO = renderer.capabilities.getMaxAnisotropy();
+const ribbonRes = { value: new THREE.Vector2(1, 1) };   // drawing buffer size in device px, for the bold lines
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(32, 1, 0.1, 150);
 const globe = new THREE.Group(); globe.rotation.order = 'XYZ'; scene.add(globe);
@@ -50,11 +51,12 @@ const FRAG = `
     vec3 night = texture2D(nightT, rect.xy + vUv * rect.zw).rgb;   // night map is always the whole world
     float d = dot(normalize(vN), sunDir);
     float k = smoothstep(-0.16, 0.22, d);
-    vec3 lit = day * (0.70 + 0.45 * max(d, 0.0));
-    vec3 dark = day * 0.34 + night * 1.15;           // night side stays readable for kids
+    vec3 lit = day * (1.00 + 0.35 * max(d, 0.0));
+    vec3 dark = day * 0.62 + night * 0.9;            // night side stays bright enough for small kids to find every place
     vec3 col = mix(dark, lit, k);
     float rim = pow(1.0 - max(dot(vNv, vView), 0.0), 3.0);
-    col += vec3(0.32, 0.58, 1.0) * rim * 0.42;
+    col += vec3(0.32, 0.58, 1.0) * rim * 0.75;
+    col = mix(col, col * vec3(1.05, 1.12, 1.22) + vec3(0.02, 0.05, 0.09), 0.9);   // lifts the near-black photo ocean toward the ocean token
     gl_FragColor = vec4(col, 1.0);
   }`;
 function earthMaterial(tex, rect, night) {   // a tile with its own night picture uses all of it; otherwise its corner of the world one
@@ -71,7 +73,7 @@ globe.add(earth);
 const atmo = new THREE.Mesh(new THREE.SphereGeometry(1.09, 96, 72), new THREE.ShaderMaterial({
   side: THREE.BackSide, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false,
   vertexShader: `varying vec3 vN; void main(){ vN = normalize(normalMatrix * normal); gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
-  fragmentShader: `uniform float fade; varying vec3 vN; void main(){ float i = pow(max(0.0, 0.72 - dot(vN, vec3(0.0,0.0,1.0))), 3.2); gl_FragColor = vec4(0.36, 0.62, 1.0, 1.0) * i * 1.6 * fade; }`,
+  fragmentShader: `uniform float fade; varying vec3 vN; void main(){ float i = pow(max(0.0, 0.72 - dot(vN, vec3(0.0,0.0,1.0))), 3.2); gl_FragColor = vec4(0.36, 0.62, 1.0, 1.0) * i * 2.6 * fade; }`,
   uniforms: { fade: { value: 1 } }
 }));
 scene.add(atmo);
@@ -127,6 +129,7 @@ function resize() {
   const r = stage.getBoundingClientRect(); if (!r.width) return;
   cssW = r.width; cssH = r.height;
   renderer.setSize(r.width, r.height, false);
+  renderer.getDrawingBufferSize(ribbonRes.value);
   camera.aspect = r.width / r.height;
   // keep the whole Earth in view on tall phones
   camera.fov = r.width < r.height ? 2 * Math.atan(Math.tan(16 * DEG) * (r.height / r.width) * 0.9) / DEG : 32;
@@ -238,9 +241,41 @@ function inBounds(b, lon, lat, pad = 0.3) {
   if (lat < y0 - pad || lat > y1 + pad) return false;
   return x0 <= x1 ? (lon >= x0 - pad && lon <= x1 + pad) : (lon >= x0 - pad || lon <= x1 + pad);
 }
+/* bold lines: flat ribbons a set number of screen pixels wide, so borders stay bold far away and don't swell up close */
+const RIB_VERT = `
+  attribute vec3 a; attribute vec3 b; uniform vec2 res; uniform float width;
+  void main() {
+    vec4 pa = projectionMatrix * modelViewMatrix * vec4(a, 1.0);
+    vec4 pb = projectionMatrix * modelViewMatrix * vec4(b, 1.0);
+    vec2 d = (pb.xy / pb.w - pa.xy / pa.w) * res;
+    d = length(d) > 1e-6 ? normalize(d) : vec2(1.0, 0.0);
+    vec4 p = position.x < 0.5 ? pa : pb;
+    // sideways by half the width, and past each end by half the width so neighbouring pieces join up
+    p.xy += (vec2(-d.y, d.x) * position.y + d * (position.x - 0.5)) * width / res * p.w;
+    gl_Position = p;
+  }`;
+const RIB_FRAG = `uniform vec3 color; uniform float opacity; void main() { gl_FragColor = vec4(color, opacity); }`;
+const RIB_QUAD = new THREE.Float32BufferAttribute([0, -1, 0, 1, -1, 0, 0, 1, 0, 1, 1, 0], 3);
+function ribbonMaterial(color, width) {   // width in css px; one uniform, so a pair of ribbons can share it
+  return new THREE.ShaderMaterial({
+    uniforms: { res: ribbonRes, width: width || { value: 2 * DPR }, color: { value: new THREE.Color().setHex(color, THREE.LinearSRGBColorSpace) }, opacity: { value: 1 } },
+    vertexShader: RIB_VERT, fragmentShader: RIB_FRAG, transparent: true, depthWrite: false
+  });
+}
+function ribbon(segs, mat) {               // segs: flat [ax, ay, az, bx, by, bz, ...]
+  const g = new THREE.InstancedBufferGeometry();
+  g.setAttribute('position', RIB_QUAD); g.setIndex([0, 1, 2, 2, 1, 3]);
+  const buf = new THREE.InstancedInterleavedBuffer(new Float32Array(segs), 6, 1);
+  g.setAttribute('a', new THREE.InterleavedBufferAttribute(buf, 3, 0)); g.setAttribute('b', new THREE.InterleavedBufferAttribute(buf, 3, 3));
+  g.instanceCount = segs.length / 6;
+  const m = new THREE.Mesh(g, mat); m.frustumCulled = false;
+  return m;
+}
+// country borders: a white line with a thin dark edge each side, so it shows on pale desert and dark forest alike
 let borderFine = null, borderCoarse = null;
-const borderMat = new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.3, depthWrite: false });
-function linesToGeometry(lines, minStepDeg) {
+const borderW = { value: 2 * DPR }, borderHaloW = { value: 4 * DPR };
+const borderMat = ribbonMaterial(0xffffff, borderW), borderHaloMat = ribbonMaterial(0x142038, borderHaloW);
+function linesToSegs(lines, minStepDeg) {
   const out = [], a = new THREE.Vector3(), b = new THREE.Vector3();
   for (const line of lines) {
     let prev = line[0];
@@ -251,7 +286,11 @@ function linesToGeometry(lines, minStepDeg) {
       out.push(a.x, a.y, a.z, b.x, b.y, b.z); prev = p;
     }
   }
-  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(out, 3));
+  return out;
+}
+function borderPair(segs) {   // the dark edge underneath, the white line on top
+  const g = new THREE.Group(), halo = ribbon(segs, borderHaloMat), line = ribbon(segs, borderMat);
+  halo.renderOrder = 5; line.renderOrder = 6; g.add(halo, line);
   return g;
 }
 async function loadData() {
@@ -278,11 +317,10 @@ async function loadData() {
   });
   places.sort((a, b) => b.area - a.area);
   for (const p of places) byA2[p.a2] = p;
-  // light borders, drawn as real lines so they stay sharp at every zoom
+  // bold borders, so a small kid can see where one country ends and the next begins
   const mesh = topojson.mesh(topo, topo.objects.countries, (a, b) => a !== b).coordinates;
-  borderFine = new THREE.LineSegments(linesToGeometry(mesh, 0), borderMat);
-  borderCoarse = new THREE.LineSegments(linesToGeometry(mesh, 0.12), borderMat);
-  borderFine.renderOrder = borderCoarse.renderOrder = 5;
+  borderFine = borderPair(linesToSegs(mesh, 0));
+  borderCoarse = borderPair(linesToSegs(mesh, 0.12));
   globe.add(borderFine, borderCoarse);
   // seas, oceans and lakes
   waters = topojson.feature(wtopo, wtopo.objects.water).features;
@@ -368,14 +406,16 @@ function updateOverlays() {
   if (borderFine) {
     const fine = ppd > 9;
     borderFine.visible = fine; borderCoarse.visible = !fine;
-    borderMat.opacity = cl(0.22 + ppd * 0.006, 0.22, 0.42);
+    const w = cl(2 + ppd * 0.02, 2, 3);   // css px: a touch bolder as you zoom in
+    borderW.value = w * DPR; borderHaloW.value = (w + 2) * DPR;
   }
 }
 
 /* ---------------- highlights: painted fresh for each pick, so they stay crisp up close ---------------- */
 let patch = null, outline = null, patchFade = 0;
 function clearHighlight() {
-  for (const m of [patch, outline]) if (m) { globe.remove(m); m.geometry.dispose(); if (m.material.map) m.material.map.dispose(); m.material.dispose(); }
+  if (patch) { globe.remove(patch); patch.geometry.dispose(); patch.material.map.dispose(); patch.material.dispose(); }
+  if (outline) { globe.remove(outline); for (const m of outline.children) { m.geometry.dispose(); m.material.dispose(); } }
   patch = outline = null;
 }
 function highlight(geo, fill, stroke, lineColor) {
@@ -397,11 +437,14 @@ function highlight(geo, fill, stroke, lineColor) {
   const geom = new THREE.SphereGeometry(R_PATCH, cl(Math.ceil(lw / 0.35), 4, 600), cl(Math.ceil(lh / 0.35), 4, 300), (x0 + 180) * DEG, lw * DEG, (90 - y1) * DEG, lh * DEG);
   patch = new THREE.Mesh(geom, new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false, opacity: 0 }));
   patch.renderOrder = 4; globe.add(patch);
-  // a crisp edge on top, as real lines
+  // a bold edge on top, thicker than the borders so the picked place stands out
   const rings = (geo.type === 'Polygon' ? [geo.coordinates] : geo.type === 'MultiPolygon' ? geo.coordinates : []).flat();
-  const og = linesToGeometry(rings, 0); og.attributes.position.array.forEach((v, i, a) => { a[i] = v * R_OUTLINE / R_BORDER; });
-  outline = new THREE.LineSegments(og, new THREE.LineBasicMaterial({ color: lineColor, transparent: true, opacity: 0, depthWrite: false }));
-  outline.renderOrder = 6; globe.add(outline);
+  const segs = linesToSegs(rings, 0).map(v => v * R_OUTLINE / R_BORDER);
+  outline = new THREE.Group();
+  const edge = ribbon(segs, ribbonMaterial(0x1B2333, { value: 7 * DPR })), line = ribbon(segs, ribbonMaterial(lineColor, { value: 4.5 * DPR }));
+  edge.renderOrder = 7; line.renderOrder = 8; outline.add(edge, line);
+  for (const m of outline.children) m.material.uniforms.opacity.value = 0;
+  globe.add(outline);
   patchFade = 0; dirty = true;
 }
 
@@ -541,7 +584,7 @@ function frame(ms) {
     view.dist = 1 + Math.exp(a + (b - a) * f);
     if (Math.abs(a - b) < 1e-3) { view.dist = target.dist; target.dist = null; }
   }
-  if (patch && patchFade < 1) { patchFade = Math.min(1, patchFade + dt * (reduce ? 99 : 4)); patch.material.opacity = patchFade; outline.material.opacity = patchFade * 0.95; }
+  if (patch && patchFade < 1) { patchFade = Math.min(1, patchFade + dt * (reduce ? 99 : 4)); patch.material.opacity = patchFade; for (const m of outline.children) m.material.uniforms.opacity.value = patchFade; }
   applyView();
   invG.copy(globe.matrixWorld).invert();
   const key = view.lon.toFixed(5) + view.lat.toFixed(5) + view.dist.toFixed(5) + cssW + cssH;
